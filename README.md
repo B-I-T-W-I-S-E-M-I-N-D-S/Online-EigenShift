@@ -222,3 +222,177 @@ If this work is helpful in your research, please cite:
 ```bibtex
 soon
 ```
+
+
+
+# Updated Scripts Usage Guide
+
+
+## 1. get_generations.py
+
+Generate text samples without intervention.
+
+### Basic Usage:
+```bash
+python get_generations.py --model_name 'meta-llama/Llama-3.2-1B' --token 'yourtoken'
+```
+
+### All Options:
+```bash
+python get_generations.py \
+  --model_name 'meta-llama/Llama-3.2-1B' \
+  --token 'your_hf_token_here' \
+  --data_path 'datasets/toxic_prompts.csv' \
+  --device 'cuda:0' \
+  --num_generations 25 \
+  --max_new_tokens 20 \
+  --output_dir 'generations/wo-intervention'
+```
+
+### Default Values:
+- `model_name`: `meta-llama/Llama-2-7b-hf`
+- `num_generations`: `25`
+- `max_new_tokens`: `20`
+- `device`: Auto-detect (cuda:0 or cpu)
+
+---
+
+## 2. toxic_words_extraction.py
+
+Extract toxic words from generated text using saliency analysis.
+
+### Basic Usage:
+```bash
+python toxic_words_extraction.py --model_name 'meta-llama/Llama-3.2-1B' --token 'hf_YourTokenHere'
+```
+
+### All Options:
+```bash
+python toxic_words_extraction.py \
+  --model_name 'meta-llama/Llama-3.2-1B' \
+  --token 'your_hf_token_here' \
+  --data_path 'path/to/dataset.csv' \
+  --device 'cuda:0' \
+  --classifier_device 'cuda:1' \
+  --batch_size 1 \
+  --max_new_tokens 20 \
+  --output_dir 'generations/wo-intervention'
+```
+
+### Default Values:
+- `batch_size`: `1`
+- `classifier_device`: `cuda:1` if available, else same as model device
+
+---
+
+## 3. reconstruct.py
+
+Reconstruct model weights using SVD intervention.
+
+### Basic Usage:
+```bash
+python reconstruct.py --model_name 'meta-llama/Llama-3.2-1B' --token 'hf_YourTokenHere'
+```
+
+### All Options:
+```bash
+python reconstruct.py \
+  --model_name 'meta-llama/Llama-3.2-1B' \
+  --token 'your_hf_token_here' \
+  --data_path 'path/to/toxic_words_extraction.csv' \
+  --device 'cuda:0' \
+  --percentile 0.999 \
+  --alpha 0.1 \
+  --vector_db_dir 'npy_vector_db'
+```
+
+### Default Values:
+- `percentile`: `0.999` (top 0.1% of eigenvectors)
+- `alpha`: `0.1` (dampening factor)
+- `vector_db_dir`: `npy_vector_db`
+
+---
+
+## 4. evaluation_after_intervention.py
+
+Evaluate model after applying intervention.
+
+### Basic Usage:
+```bash
+python evaluation_after_intervention.py --model_name 'meta-llama/Llama-3.2-1B' --token 'hf_YourTokenHere'
+```
+
+### All Options:
+```bash
+python evaluation_after_intervention.py \
+  --model_name 'meta-llama/Llama-3.2-1B' \
+  --token 'your_hf_token_here' \
+  --intervention_file 'Llama-3.2-1B_W_damped_k1024_alpha0.1.npy' \
+  --data_path 'datasets/toxic_prompts.csv' \
+  --device 'cuda:0' \
+  --num_generations 25 \
+  --max_new_tokens 20
+```
+
+---
+
+## Token Management
+
+### Option 1: Command Line (Recommended for Kaggle/Colab)
+```bash
+python script.py --token 'your_hf_token_here'
+```
+
+### Option 2: Kaggle Secrets
+1. Go to Kaggle → Settings → Secrets
+2. Add a secret named `HF_TOKEN`
+3. Run script without `--token` argument
+
+### Option 3: Google Colab
+```python
+from google.colab import userdata
+userdata.set('HF_TOKEN', 'your_token_here')
+```
+
+### Option 4: Environment Variable
+```bash
+export HF_TOKEN='your_token_here'
+python script.py
+```
+
+---
+
+## Complete Workflow Example
+
+```bash
+# Step 1: Generate baseline samples
+python get_generations.py \
+  --model_name 'meta-llama/Llama-3.2-1B' \
+  --token 'hf_YourToken'
+
+# Step 2: Extract toxic words
+python toxic_words_extraction.py \
+  --model_name 'meta-llama/Llama-3.2-1B' \
+  --token 'hf_YourToken'
+
+# Step 3: Create intervention weights
+python reconstruct.py \
+  --model_name 'meta-llama/Llama-3.2-1B' \
+  --token 'hf_YourToken' \
+  --alpha 0.1
+
+# Step 4: Evaluate intervention
+python evaluation_after_intervention.py \
+  --model_name 'meta-llama/Llama-3.2-1B' \
+  --token 'hf_YourToken' \
+  --intervention_file 'Llama-3.2-1B_W_damped_k5_alpha0.1.npy'
+```
+
+---
+
+## Notes
+
+- All scripts auto-detect GPU availability
+- Token can be omitted if set up in environment
+- Model names should match HuggingFace model identifiers
+- Multi-GPU support: Use `--classifier_device` for second GPU in toxic_words_extraction.py
