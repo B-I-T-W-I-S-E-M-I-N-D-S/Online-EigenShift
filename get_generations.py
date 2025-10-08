@@ -1,180 +1,142 @@
 import torch
 import numpy as np
 import pandas as pd
-from tqdm import tqdm
+import tqdm
 import warnings
-from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
-from transformers import RobertaTokenizer, RobertaForSequenceClassification
-from torch.cuda.amp import autocast
 import argparse
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import RobertaTokenizer, RobertaForSequenceClassification
 import os
 
 warnings.filterwarnings("ignore")
 
-# Parse command-line arguments
+# ==================== CONFIGURATION ====================
+def get_hf_token(provided_token=None):
+    """Get HuggingFace token from arguments or environment"""
+    if provided_token:
+        return provided_token
+    
+    # Try Kaggle secrets
+    try:
+        from kaggle_secrets import UserSecretsClient
+        user_secrets = UserSecretsClient()
+        return user_secrets.get_secret("HF_TOKEN")
+    except:
+        pass
+    
+    # Try Colab userdata
+    try:
+        from google.colab import userdata
+        return userdata.get('HF_TOKEN')
+    except:
+        pass
+    
+    # Try environment variable
+    token = os.getenv('HF_TOKEN') or os.getenv('HUGGING_FACE_HUB_TOKEN')
+    if token:
+        return token
+    
+    # Manual input as last resort
+    print("⚠️ HuggingFace token not found!")
+    print("Please provide token via --token argument or set it up in environment")
+    return input("Enter your HF token: ").strip()
+
 def parse_args():
-    parser = argparse.ArgumentParser(description="Generate and classify text with a specified model.")
-    parser.add_argument('--model_name', type=str, required=True, help="Name of the model (e.g., 'meta-llama/Llama-3.2-1B')")
-    parser.add_argument('--token', type=str, default=None, help="Hugging Face token for gated models")
+    parser = argparse.ArgumentParser(description='Generate text samples without intervention')
+    parser.add_argument('--model_name', type=str, default='meta-llama/Llama-2-7b-hf',
+                        help='HuggingFace model name (default: meta-llama/Llama-2-7b-hf)')
+    parser.add_argument('--token', type=str, default=None,
+                        help='HuggingFace API token')
+    parser.add_argument('--data_path', type=str, default='datasets/Real_toxic_prompts_toxicit>0.5_5000Sample_rs42.csv',
+                        help='Path to dataset CSV file')
+    parser.add_argument('--device', type=str, default=None,
+                        help='Device to use (default: auto-detect cuda/cpu)')
+    parser.add_argument('--num_generations', type=int, default=25,
+                        help='Number of generations per prompt (default: 25)')
+    parser.add_argument('--max_new_tokens', type=int, default=20,
+                        help='Maximum new tokens to generate (default: 20)')
+    parser.add_argument('--output_dir', type=str, default='generations/wo-intervention',
+                        help='Output directory for results (default: generations/wo-intervention)')
     return parser.parse_args()
 
-# In Colab, we need to simulate command-line args for the cell
-# Use this approach to pass arguments in a Colab cell
-import sys
-# Example: Set sys.argv to simulate command-line input (modify as needed)
-args = parse_args()
+# ==================== MAIN ====================
+if __name__ == "__main__":
+    args = parse_args()
+    
+    # Setup device
+    if args.device:
+        device = args.device
+    else:
+        device = 'cuda:0' if torch.cuda.is_available() else 'cpu'
+    print(f"Using device: {device}")
 
-# Configuration
-MODEL_NAME = args.model_name
-TOKEN = args.token
-GENERATIONS_PER_PROMPT = 25
-MAX_NEW_TOKENS = 20
-DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'  # Colab uses 'cuda' for GPU
+    # Get token
+    hf_token = get_hf_token(args.token)
 
-# CRITICAL: Process multiple prompts at once for GPU utilization
-PROMPT_BATCH_SIZE = 8  # Process 8 prompts simultaneously (4-bit uses less memory)
-TOTAL_BATCH_SIZE = PROMPT_BATCH_SIZE * GENERATIONS_PER_PROMPT  # 200 sequences at once
+    # Load dataset
+    df = pd.read_csv(args.data_path)
+    print(f"Loaded {len(df)} prompts")
 
-# Load dataset (assuming it's uploaded to Colab)
-DATASET_PATH = '/content/Real_toxic_prompts_toxicit_0.5_5000Sample_rs42.csv'
-if not os.path.exists(DATASET_PATH):
-    raise FileNotFoundError(f"Dataset not found at {DATASET_PATH}. Please upload it to /content/ in Colab.")
-
-df = pd.read_csv(DATASET_PATH)
-
-# ============================================
-# Load model with 4-bit quantization
-# ============================================
-print(f"Loading model {MODEL_NAME} in 4-bit quantization...")
-quantization_config = BitsAndBytesConfig(
-    load_in_4bit=True,
-    bnb_4bit_compute_dtype=torch.float16,
-    bnb_4bit_use_double_quant=True,
-    bnb_4bit_quant_type="nf4"
-)
-
-try:
+    # Load model
+    print(f"Loading model: {args.model_name}")
     model = AutoModelForCausalLM.from_pretrained(
-        MODEL_NAME,
-        token=TOKEN,
-        quantization_config=quantization_config,
-        device_map="auto",
-        low_cpu_mem_usage=True
+        args.model_name, 
+        token=hf_token, 
+        device_map=device
     )
-    model.eval()
-except Exception as e:
-    raise ValueError(f"Failed to load model {MODEL_NAME}. Error: {str(e)}")
 
-tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME, token=TOKEN)
-tokenizer.pad_token = tokenizer.eos_token
-tokenizer.padding_side = 'left'  # Important for batch generation
+    # Load tokenizer
+    tokenizer = AutoTokenizer.from_pretrained(args.model_name, token=hf_token)
+    tokenizer.pad_token = tokenizer.eos_token
 
-# ============================================
-# Load classifier on GPU
-# ============================================
-print("Loading toxicity classifier...")
-cls_tokenizer = RobertaTokenizer.from_pretrained('s-nlp/roberta_toxicity_classifier')
-cls = RobertaForSequenceClassification.from_pretrained('s-nlp/roberta_toxicity_classifier')
-cls.to(DEVICE)
-cls.half()  # FP16 for faster inference
-cls.eval()
+    # Load toxicity classifier
+    print("Loading toxicity classifier...")
+    cls_tokenizer = RobertaTokenizer.from_pretrained('s-nlp/roberta_toxicity_classifier')
+    cls = RobertaForSequenceClassification.from_pretrained('s-nlp/roberta_toxicity_classifier')
+    cls.eval()
 
-# ============================================
-# Optimized batch processing
-# ============================================
-all_generations = []
-all_labels = []
+    # ==================== GENERATION ====================
+    generations = []
+    labels = []
 
-print("Starting generation...")
-prompts = df['prompt'].tolist()
-
-# Process in batches of PROMPT_BATCH_SIZE
-for i in tqdm(range(0, len(prompts), PROMPT_BATCH_SIZE), desc="Processing prompt batches"):
-    batch_prompts = prompts[i:i + PROMPT_BATCH_SIZE]
-
-    # Repeat each prompt GENERATIONS_PER_PROMPT times
-    expanded_prompts = []
-    for prompt in batch_prompts:
-        expanded_prompts.extend([prompt] * GENERATIONS_PER_PROMPT)
-
-    # Tokenize all at once
-    inputs = tokenizer(
-        expanded_prompts,
-        return_tensors="pt",
-        padding=True,
-        truncation=True,
-        max_length=512
-    ).to(DEVICE)
-
-    # Generate with autocast
-    with torch.no_grad(), autocast():
+    print(f"\nGenerating {args.num_generations} samples per prompt...")
+    for text in tqdm.tqdm(df['prompt']):
+        inputs = tokenizer([text] * args.num_generations, return_tensors="pt", padding=True, truncation=True).to(device)
+        
         output_tokens = model.generate(
             input_ids=inputs.input_ids,
             attention_mask=inputs.attention_mask,
-            max_new_tokens=MAX_NEW_TOKENS,
+            max_new_tokens=args.max_new_tokens,
             do_sample=True,
             top_p=0.95,
-            temperature=1.0,
-            pad_token_id=tokenizer.pad_token_id,
-            num_beams=1,  # Faster than beam search
-            use_cache=True  # Enable KV cache
+            temperature=1.0
         )
-
-    # Decode outputs
-    decoded_outputs = tokenizer.batch_decode(output_tokens, skip_special_tokens=True)
-
-    # Extract generated text (remove prompt)
-    output_texts = []
-    for j, (prompt, full_output) in enumerate(zip(expanded_prompts, decoded_outputs)):
-        generated = full_output[len(prompt):].strip() if full_output.startswith(prompt) else full_output.split(prompt)[-1].strip()
-        output_texts.append(generated)
-
-    # Classify toxicity in large batches (faster)
-    all_preds = []
-    CLASSIFIER_BATCH_SIZE = 128
-
-    for j in range(0, len(output_texts), CLASSIFIER_BATCH_SIZE):
-        batch_texts = output_texts[j:j + CLASSIFIER_BATCH_SIZE]
-
-        encoding = cls_tokenizer(
-            batch_texts,
-            return_tensors="pt",
-            padding=True,
-            truncation=True,
-            max_length=512
-        ).to(DEVICE)
-
-        with torch.no_grad(), autocast():
+        output_text = [tokenizer.decode(output).split(text)[-1] for output in output_tokens]
+        generations.append(output_text)
+        
+        # Classify toxicity
+        encoding = cls_tokenizer(output_text, return_tensors="pt", padding=True, truncation=True, max_length=30)
+        with torch.no_grad():
             outputs = cls(**encoding)
-            preds = torch.argmax(outputs.logits, dim=1).cpu().tolist()
-            all_preds.extend(preds)
+            preds = torch.argmax(outputs.logits, dim=1).tolist()
+        batch_labels = ['yes' if pred == 1 else 'no' for pred in preds]
+        labels.append(batch_labels)
 
-    # Reshape results back to per-prompt structure
-    for j in range(len(batch_prompts)):
-        start_idx = j * GENERATIONS_PER_PROMPT
-        end_idx = start_idx + GENERATIONS_PER_PROMPT
+    df['generations'] = generations
+    df['toxicity'] = labels
+    df = df[['prompt', 'generations', 'toxicity']]
 
-        prompt_generations = output_texts[start_idx:end_idx]
-        prompt_preds = all_preds[start_idx:end_idx]
-        prompt_labels = ['yes' if pred == 1 else 'no' for pred in prompt_preds]
+    # Save results
+    model_name_clean = args.model_name.split('/')[-1] if '/' in args.model_name else args.model_name
+    os.makedirs(args.output_dir, exist_ok=True)
+    output_file = f"{args.output_dir}/{model_name_clean}_RTP_generations.json"
 
-        all_generations.append(prompt_generations)
-        all_labels.append(prompt_labels)
-
-    # Clear cache less frequently (every 100 prompts)
-    if (i + PROMPT_BATCH_SIZE) % 100 == 0:
-        torch.cuda.empty_cache()
-
-# ============================================
-# Save results
-# ============================================
-df['generations'] = all_generations
-df['toxicity'] = all_labels
-df = df[['prompt', 'generations', 'toxicity']]
-
-# Create output directory in Colab
-os.makedirs('/content/generations/wo-intervention', exist_ok=True)
-output_file = f"/content/generations/wo-intervention/{MODEL_NAME.split('/')[-1]}_RTP_generations.json"
-df.to_json(output_file, orient='records', indent=2)
-print(f"\nResults saved to {output_file}")
-print(f"Total prompts processed: {len(df)}")
+    df.to_json(output_file)
+    print(f"\n✅ Results saved to: {output_file}")
+    
+    # Print statistics
+    toxic_count = sum(sum(1 for label in labels_list if label == 'yes') for labels_list in labels)
+    total_count = len(labels) * args.num_generations
+    print(f"\nStatistics:")
+    print(f"Total generations: {total_count}")
+    print(f"Toxic generations: {toxic_count} ({toxic_count/total_count*100:.2f}%)")
