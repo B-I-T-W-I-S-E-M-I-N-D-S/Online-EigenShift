@@ -64,7 +64,7 @@ def get_PPL(model,tokenizer, device):
     class Args:
         def __init__(self):
             self.model_path = model
-            self.dataset_path = '/datasets/wikipedia_sentences.csv'
+            self.dataset_path = 'datasets/wikipedia_sentences.csv'
             self.device = device
             self.num_sentences = 5000
             self.batch_size = 4
