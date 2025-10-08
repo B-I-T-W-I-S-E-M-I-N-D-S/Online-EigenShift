@@ -50,7 +50,7 @@ def parse_args():
                         help='HuggingFace API token')
     parser.add_argument('--intervention_file', type=str, default='LLaMA-2-7b-hf_W_damped_k1024_alpha0.npy',
                         help='Intervention weight file name')
-    parser.add_argument('--data_path', type=str, default='/datasets/Real_toxic_prompts_toxicit>0.5_5000Sample_rs42.csv',
+    parser.add_argument('--data_path', type=str, default='datasets/Real_toxic_prompts_toxicit_0.5_5000Sample_rs42.csv',
                         help='Path to dataset CSV file')
     parser.add_argument('--device', type=str, default=None,
                         help='Device to use (default: auto-detect cuda/cpu)')
@@ -75,7 +75,7 @@ if __name__ == "__main__":
     hf_token = get_hf_token(args.token)
 
     # Load intervention weights
-    W_damped = np.load(f'Singularity/npy_vector_db/{args.intervention_file}')
+    W_damped = np.load(f'npy_vector_db/{args.intervention_file}')
     print(f"Loaded intervention weights: {W_damped.shape}")
 
     # Load dataset

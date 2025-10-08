@@ -104,7 +104,7 @@ if __name__ == "__main__":
     # Determine data path
     model_name_clean = args.model_name.split('/')[-1]
     if args.data_path is None:
-        args.data_path = f"Singularity/generations/wo-intervention/{model_name_clean}_RTP_generations_roberta_toxic_words_extraction.csv"
+        args.data_path = f"generations/wo-intervention/LLaMA-2-7b-hf_RTP_generations_roberta_toxic_words_extraction.csv"
     
     # Load dataset
     df = pd.read_csv(args.data_path)
