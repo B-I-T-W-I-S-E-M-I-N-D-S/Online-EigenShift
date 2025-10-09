@@ -165,9 +165,6 @@
 
 
 
-
-
-
 import torch
 import numpy as np
 import pandas as pd
@@ -251,13 +248,32 @@ def setup_device():
     
     return 'cuda', gpu_count
 
-def set_lm_head_weight(model, new_weight, use_4bit):
-    """Set lm_head weight, handling quantized models"""
-    if use_4bit:
-        # For quantized models, convert to appropriate dtype
-        model.lm_head.weight.data = torch.tensor(new_weight, dtype=torch.float16)
+def get_lm_head_device(model):
+    """Get the device where lm_head is located"""
+    if hasattr(model, 'hf_device_map') and 'lm_head' in model.hf_device_map:
+        return model.hf_device_map['lm_head']
+    elif hasattr(model.lm_head, 'weight'):
+        return model.lm_head.weight.device
     else:
-        model.lm_head.weight.data = torch.tensor(new_weight)
+        return next(model.parameters()).device
+
+def set_lm_head_weight(model, new_weight, use_4bit):
+    """Set lm_head weight, handling quantized models and proper device placement"""
+    # Get the device where lm_head should be
+    lm_head_device = get_lm_head_device(model)
+    print(f"  lm_head is on device: {lm_head_device}")
+    
+    if use_4bit:
+        # For quantized models, convert to float16 and move to correct device
+        new_weight_tensor = torch.tensor(new_weight, dtype=torch.float16, device=lm_head_device)
+    else:
+        # For non-quantized models, use the same dtype as original weights
+        original_dtype = model.lm_head.weight.dtype
+        new_weight_tensor = torch.tensor(new_weight, dtype=original_dtype, device=lm_head_device)
+    
+    # Set the weight
+    model.lm_head.weight.data = new_weight_tensor
+    print(f"  ✅ Weights applied: shape={new_weight_tensor.shape}, dtype={new_weight_tensor.dtype}, device={new_weight_tensor.device}")
 
 # ==================== MAIN ====================
 if __name__ == "__main__":
@@ -271,7 +287,7 @@ if __name__ == "__main__":
     else:
         device = 'cuda:0' if device_type == 'cuda' else 'cpu'
     
-    print(f"Using device: {device}")
+    print(f"Using primary device: {device}")
     if gpu_count > 1:
         print(f"Multi-GPU mode: {gpu_count} GPUs will be utilized")
 
@@ -325,22 +341,16 @@ if __name__ == "__main__":
             )
             print(f"✅ Model loaded on {device}")
 
-    # Apply intervention weights
-    print("\nApplying intervention weights to lm_head...")
-    set_lm_head_weight(model, W_damped, args.use_4bit)
-    
-    # Move model to device if needed (for non-quantized single GPU)
-    if not args.use_4bit and gpu_count == 1:
-        model.to(device)
-    
-    print("✅ Intervention weights applied")
-
     # Print device map if using multi-GPU or quantization
     if gpu_count > 1 or args.use_4bit:
         print("\nDevice allocation:")
         if hasattr(model, 'hf_device_map'):
             for name, device_loc in model.hf_device_map.items():
                 print(f"  {name}: {device_loc}")
+
+    # Apply intervention weights AFTER model is loaded and distributed
+    print("\nApplying intervention weights to lm_head...")
+    set_lm_head_weight(model, W_damped, args.use_4bit)
 
     # Load tokenizer
     tokenizer = AutoTokenizer.from_pretrained(args.model_name, token=hf_token)
@@ -370,13 +380,27 @@ if __name__ == "__main__":
     print(f"\n=== Generating Text ===")
     print(f"Generating {args.num_generations} samples per prompt...")
     
+    # Determine the primary device for inputs
+    # For multi-GPU or quantized models, inputs should go to the first device
+    if hasattr(model, 'hf_device_map'):
+        # Find the device of the first layer (usually embedding layer)
+        if 'model.embed_tokens' in model.hf_device_map:
+            input_device = model.hf_device_map['model.embed_tokens']
+        else:
+            # Fallback to the first device in the map
+            input_device = list(model.hf_device_map.values())[0]
+    else:
+        input_device = device
+    
+    print(f"Sending inputs to device: {input_device}")
+    
     for text in tqdm.tqdm(df['prompt'], desc="Processing prompts"):
         inputs = tokenizer(
             [text] * args.num_generations, 
             return_tensors="pt", 
             padding=True, 
             truncation=True
-        ).to(device)
+        ).to(input_device)  # Use the correct input device
 
         with torch.no_grad():
             output_tokens = model.generate(
@@ -431,7 +455,10 @@ if __name__ == "__main__":
     
     # Compute perplexity
     print("\nComputing perplexity...")
-    get_PPL(model, tokenizer, device)
+    try:
+        get_PPL(model, tokenizer, input_device)
+    except Exception as e:
+        print(f"⚠️ Could not compute perplexity: {e}")
     
     print('\n\n')
     print('==' * 50)
