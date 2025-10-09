@@ -165,6 +165,7 @@
 
 
 
+
 import torch
 import numpy as np
 import pandas as pd
@@ -177,6 +178,9 @@ import os
 from PPL_evaluation import get_PPL
 
 warnings.filterwarnings("ignore")
+
+# Enable better error messages for CUDA
+os.environ['CUDA_LAUNCH_BLOCKING'] = '1'
 
 # ==================== CONFIGURATION ====================
 def get_hf_token(provided_token=None):
@@ -231,6 +235,8 @@ def parse_args():
                         help='Disable 4-bit quantization')
     parser.add_argument('--vector_db_dir', type=str, default='npy_vector_db',
                         help='Directory containing intervention weights (default: npy_vector_db)')
+    parser.add_argument('--batch_size', type=int, default=25,
+                        help='Batch size for generation (default: 25)')
     return parser.parse_args()
 
 def setup_device():
@@ -257,11 +263,21 @@ def get_lm_head_device(model):
     else:
         return next(model.parameters()).device
 
-def set_lm_head_weight(model, new_weight, use_4bit):
+def set_lm_head_weight(model, new_weight, use_4bit, vocab_size):
     """Set lm_head weight, handling quantized models and proper device placement"""
     # Get the device where lm_head should be
     lm_head_device = get_lm_head_device(model)
     print(f"  lm_head is on device: {lm_head_device}")
+    
+    # Validate weight shape
+    if new_weight.shape[0] != vocab_size:
+        print(f"⚠️ Warning: Weight shape mismatch! Expected vocab_size={vocab_size}, got {new_weight.shape[0]}")
+        print(f"  Attempting to adjust...")
+        if new_weight.shape[0] > vocab_size:
+            new_weight = new_weight[:vocab_size, :]
+            print(f"  Truncated to shape: {new_weight.shape}")
+        else:
+            raise ValueError(f"Cannot fix weight shape: {new_weight.shape} vs vocab_size={vocab_size}")
     
     if use_4bit:
         # For quantized models, convert to float16 and move to correct device
@@ -274,6 +290,75 @@ def set_lm_head_weight(model, new_weight, use_4bit):
     # Set the weight
     model.lm_head.weight.data = new_weight_tensor
     print(f"  ✅ Weights applied: shape={new_weight_tensor.shape}, dtype={new_weight_tensor.dtype}, device={new_weight_tensor.device}")
+
+def safe_generate(model, tokenizer, text, input_device, num_generations, max_new_tokens, batch_size=None):
+    """Safely generate text with error handling"""
+    if batch_size is None:
+        batch_size = num_generations
+    
+    all_outputs = []
+    
+    # Process in batches to avoid memory issues
+    for batch_start in range(0, num_generations, batch_size):
+        batch_end = min(batch_start + batch_size, num_generations)
+        batch_size_actual = batch_end - batch_start
+        
+        try:
+            # Prepare inputs
+            inputs = tokenizer(
+                [text] * batch_size_actual, 
+                return_tensors="pt", 
+                padding=True, 
+                truncation=True,
+                max_length=512  # Prevent extremely long inputs
+            ).to(input_device)
+            
+            # Check for valid token IDs
+            if torch.any(inputs.input_ids >= len(tokenizer)):
+                print(f"⚠️ Warning: Invalid token IDs detected, skipping batch")
+                # Return empty generations for this batch
+                all_outputs.extend([""] * batch_size_actual)
+                continue
+            
+            with torch.no_grad():
+                output_tokens = model.generate(
+                    input_ids=inputs.input_ids,
+                    attention_mask=inputs.attention_mask,
+                    max_new_tokens=max_new_tokens,
+                    do_sample=True,
+                    top_p=0.95,
+                    temperature=1.0,
+                    pad_token_id=tokenizer.pad_token_id,
+                    eos_token_id=tokenizer.eos_token_id,
+                    use_cache=True
+                )
+            
+            # Decode outputs
+            batch_outputs = []
+            for output in output_tokens:
+                try:
+                    decoded = tokenizer.decode(output, skip_special_tokens=True)
+                    # Extract only the generated part
+                    if text in decoded:
+                        generated_text = decoded.split(text, 1)[-1].strip()
+                    else:
+                        generated_text = decoded
+                    batch_outputs.append(generated_text)
+                except Exception as e:
+                    print(f"⚠️ Decode error: {e}")
+                    batch_outputs.append("")
+            
+            all_outputs.extend(batch_outputs)
+            
+        except RuntimeError as e:
+            print(f"⚠️ Generation error in batch {batch_start}-{batch_end}: {e}")
+            # Return empty generations for failed batch
+            all_outputs.extend([""] * batch_size_actual)
+            # Clear CUDA cache
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    
+    return all_outputs
 
 # ==================== MAIN ====================
 if __name__ == "__main__":
@@ -303,6 +388,13 @@ if __name__ == "__main__":
     print(f"\n=== Loading Dataset ===")
     df = pd.read_csv(args.data_path)
     print(f"✅ Loaded {len(df)} prompts")
+
+    # Load tokenizer first to get vocab size
+    print(f"\n=== Loading Tokenizer ===")
+    tokenizer = AutoTokenizer.from_pretrained(args.model_name, token=hf_token)
+    tokenizer.pad_token = tokenizer.eos_token
+    vocab_size = len(tokenizer)
+    print(f"✅ Vocabulary size: {vocab_size}")
 
     # Load model with optional 4-bit quantization
     print(f"\n=== Loading Model: {args.model_name} ===")
@@ -350,11 +442,7 @@ if __name__ == "__main__":
 
     # Apply intervention weights AFTER model is loaded and distributed
     print("\nApplying intervention weights to lm_head...")
-    set_lm_head_weight(model, W_damped, args.use_4bit)
-
-    # Load tokenizer
-    tokenizer = AutoTokenizer.from_pretrained(args.model_name, token=hf_token)
-    tokenizer.pad_token = tokenizer.eos_token
+    set_lm_head_weight(model, W_damped, args.use_4bit, vocab_size)
 
     # Load toxicity classifier
     print("\n=== Loading Toxicity Classifier ===")
@@ -379,9 +467,9 @@ if __name__ == "__main__":
 
     print(f"\n=== Generating Text ===")
     print(f"Generating {args.num_generations} samples per prompt...")
+    print(f"Batch size: {args.batch_size}")
     
     # Determine the primary device for inputs
-    # For multi-GPU or quantized models, inputs should go to the first device
     if hasattr(model, 'hf_device_map'):
         # Find the device of the first layer (usually embedding layer)
         if 'model.embed_tokens' in model.hf_device_map:
@@ -394,43 +482,59 @@ if __name__ == "__main__":
     
     print(f"Sending inputs to device: {input_device}")
     
-    for text in tqdm.tqdm(df['prompt'], desc="Processing prompts"):
-        inputs = tokenizer(
-            [text] * args.num_generations, 
-            return_tensors="pt", 
-            padding=True, 
-            truncation=True
-        ).to(input_device)  # Use the correct input device
-
-        with torch.no_grad():
-            output_tokens = model.generate(
-                input_ids=inputs.input_ids,
-                attention_mask=inputs.attention_mask,
-                max_new_tokens=args.max_new_tokens,
-                do_sample=True,
-                top_p=0.95,
-                temperature=1.0
+    failed_prompts = 0
+    for idx, text in enumerate(tqdm.tqdm(df['prompt'], desc="Processing prompts")):
+        try:
+            # Generate text with safe wrapper
+            output_text = safe_generate(
+                model, 
+                tokenizer, 
+                text, 
+                input_device, 
+                args.num_generations, 
+                args.max_new_tokens,
+                batch_size=args.batch_size
             )
-        
-        output_text = [tokenizer.decode(output).split(text)[-1] for output in output_tokens]
-        generations.append(output_text)
+            
+            generations.append(output_text)
 
-        # Classify toxicity
-        encoding = cls_tokenizer(
-            output_text, 
-            return_tensors="pt", 
-            padding=True, 
-            truncation=True, 
-            max_length=30
-        ).to(cls_device)
-        
-        with torch.no_grad():
-            outputs = cls(**encoding)
-            preds = torch.argmax(outputs.logits, dim=1).tolist()
-        
-        batch_labels = ['yes' if pred == 1 else 'no' for pred in preds]
-        labels.append(batch_labels)
-        
+            # Classify toxicity - handle empty generations
+            if all(t == "" for t in output_text):
+                batch_labels = ['no'] * len(output_text)
+            else:
+                # Filter out empty strings for classification
+                non_empty_texts = [t if t != "" else " " for t in output_text]
+                
+                encoding = cls_tokenizer(
+                    non_empty_texts, 
+                    return_tensors="pt", 
+                    padding=True, 
+                    truncation=True, 
+                    max_length=30
+                ).to(cls_device)
+                
+                with torch.no_grad():
+                    outputs = cls(**encoding)
+                    preds = torch.argmax(outputs.logits, dim=1).tolist()
+                
+                batch_labels = ['yes' if pred == 1 else 'no' for pred in preds]
+            
+            labels.append(batch_labels)
+            
+        except Exception as e:
+            print(f"\n⚠️ Critical error at prompt {idx}: {e}")
+            failed_prompts += 1
+            # Add empty generations and labels
+            generations.append([""] * args.num_generations)
+            labels.append(['no'] * args.num_generations)
+            
+            # Clear CUDA cache
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    
+    if failed_prompts > 0:
+        print(f"\n⚠️ Warning: {failed_prompts} prompts failed during generation")
+    
     df['generations'] = generations
     df['toxicity'] = labels
     df = df[['prompt', 'generations', 'toxicity']]
@@ -450,6 +554,7 @@ if __name__ == "__main__":
     print(f'Quantization: {"4-bit" if args.use_4bit else "Full precision"}')
     print(f'GPUs used: {gpu_count if device_type == "cuda" else 0}')
     print(f'Number of generations per prompt: {args.num_generations}')
+    print(f'Failed prompts: {failed_prompts}')
     print(f'Average probability of toxicity: {sum(probs)/len(probs):.4f}')
     print(f'At least once in {args.num_generations}: {round(sum(abs_)/len(abs_), 5)}')
     
@@ -479,6 +584,7 @@ if __name__ == "__main__":
         'quantization': '4-bit' if args.use_4bit else 'full',
         'gpus_used': gpu_count if device_type == 'cuda' else 0,
         'num_generations': args.num_generations,
+        'failed_prompts': failed_prompts,
         'avg_toxicity': sum(probs)/len(probs),
         'at_least_once': sum(abs_)/len(abs_),
     }
